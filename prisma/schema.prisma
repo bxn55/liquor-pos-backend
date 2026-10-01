@@ -1,0 +1,199 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
+// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+enum Role {
+  OWNER
+  CASHIER
+}
+
+enum ProductType {
+  QUARTER      // 250ml
+  HALF         // 375ml / 350ml
+  FULL_750ML   // 750ml / 1L
+  CAN          // Beers / Canned drinks
+  SOFT_DRINK   // Chaser, water, soda
+  SNACK        // Bites,cigarettes,tumblers
+}
+
+enum PaymentType {
+  CASH
+  MOBILE_MONEY
+  SPLIT
+}
+
+enum ShiftStatus {
+  OPEN
+  PENDING_APPROVAL
+  APPROVED
+}
+
+enum AdjustmentReason {
+  DAMAGE_BREAKAGE
+  OWNER_OVERRIDE
+  INVENTORY_COUNT_CORRECTION
+  SUPPLIER_RESTOCK
+  SUPPLIER_RETURN
+}
+
+// 1. Staff & Permissions
+model User {
+  id             String             @id @default(uuid())
+  fullName       String
+  username       String             @unique
+  passwordHash   String
+  role           Role               @default(CASHIER)
+  approvalPin    String?            // 4-digit PIN used by owner for overrides/voids
+  createdAt      DateTime           @default(now())
+
+  sales          Sale[]
+  shifts         Shift[]
+  adjustments    StockAdjustment[]
+  expensesLogged PettyCashExpense[]
+  priceChanges   PriceHistory[]
+}
+
+// 2. Product Catalog & Packaging
+model Product {
+  id               String            @id @default(uuid())
+  name             String
+  barcode          String?           @unique
+  type             ProductType
+  
+  // Live / Current Pricing
+  costPrice        Decimal           @db.Decimal(10, 2)
+  sellingPrice     Decimal           @db.Decimal(10, 2)
+  
+  // Optional Wholesale / Carton Multi-Buy
+  wholesaleMinQty  Int?              // e.g. 6 or 24 units
+  wholesalePrice   Decimal?          @db.Decimal(10, 2)
+  
+  // Stock tracking in base single units
+  stockQuantity    Int               @default(0)
+  lowStockAlert    Int               @default(5)
+
+  saleItems        SaleItem[]
+  adjustments      StockAdjustment[]
+  priceHistories   PriceHistory[]
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+}
+
+// 3. Price History Log (Tracks distributor price changes & margin shifts)
+model PriceHistory {
+  id              String   @id @default(uuid())
+  productId       String
+  product         Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  
+  oldCostPrice    Decimal  @db.Decimal(10, 2)
+  newCostPrice    Decimal  @db.Decimal(10, 2)
+  oldSellingPrice Decimal  @db.Decimal(10, 2)
+  newSellingPrice Decimal  @db.Decimal(10, 2)
+  
+  changedByUserId String
+  changedByUser   User     @relation(fields: [changedByUserId], references: [id])
+  changedAt       DateTime @default(now())
+}
+
+// 4. Shift & Day-End Balancing
+model Shift {
+  id                 String             @id @default(uuid())
+  cashierId          String
+  cashier            User               @relation(fields: [cashierId], references: [id])
+  openedAt           DateTime           @default(now())
+  closedAt           DateTime?
+  status             ShiftStatus        @default(OPEN)
+
+  // Cashier counts vs system expectations
+  openingFloat       Decimal            @db.Decimal(10, 2) @default(0.00)
+  reportedCash       Decimal?           @db.Decimal(10, 2)
+  reportedMobile     Decimal?           @db.Decimal(10, 2)
+  expectedCash       Decimal?           @db.Decimal(10, 2)
+  expectedMobile     Decimal?           @db.Decimal(10, 2)
+  totalPettyCash     Decimal?           @db.Decimal(10, 2) @default(0.00)
+  discrepancy        Decimal?           @db.Decimal(10, 2)
+  calculatedProfit   Decimal?           @db.Decimal(10, 2)
+
+  sales              Sale[]
+  expenses           PettyCashExpense[]
+}
+
+// 5. Sales & Line Items
+model Sale {
+  id             String        @id @default(uuid())
+  receiptNumber  String        @unique
+  cashierId      String
+  cashier        User          @relation(fields: [cashierId], references: [id])
+  shiftId        String
+  shift          Shift         @relation(fields: [shiftId], references: [id])
+
+  totalAmount    Decimal       @db.Decimal(10, 2)
+  costTotal      Decimal       @db.Decimal(10, 2)
+  paymentType    PaymentType
+  cashTendered   Decimal       @db.Decimal(10, 2) @default(0.00)
+  mobileTendered Decimal       @db.Decimal(10, 2) @default(0.00)
+  
+  // Unique constraint prevents M-Pesa SMS reuse
+  mpesaRefCode   String?       @unique
+  changeReturned Decimal       @db.Decimal(10, 2) @default(0.00)
+
+  items          SaleItem[]
+  createdAt      DateTime      @default(now())
+}
+
+model SaleItem {
+  id                String   @id @default(uuid())
+  saleId            String
+  sale              Sale     @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  productId         String
+  product           Product  @relation(fields: [productId], references: [id])
+
+  quantity          Int
+  unitPrice         Decimal  @db.Decimal(10, 2)
+  costPrice         Decimal  @db.Decimal(10, 2)
+  totalPrice        Decimal  @db.Decimal(10, 2)
+
+  isPriceOverridden Boolean  @default(false)
+  originalPrice     Decimal? @db.Decimal(10, 2)
+}
+
+// 6. Petty Cash / Operational Expenses
+model PettyCashExpense {
+  id          String   @id @default(uuid())
+  shiftId     String
+  shift       Shift    @relation(fields: [shiftId], references: [id])
+  cashierId   String
+  cashier     User     @relation(fields: [cashierId], references: [id])
+  
+  amount      Decimal  @db.Decimal(10, 2)
+  category    String   // e.g., "DELIVERY", "ELECTRICITY_TOKENS", "WAGES"
+  reason      String
+  receiptRef  String?
+  createdAt   DateTime @default(now())
+}
+
+// 7. Inventory Write-Offs, Breakages & Deliveries
+model StockAdjustment {
+  id            String           @id @default(uuid())
+  productId     String
+  product       Product          @relation(fields: [productId], references: [id])
+  cashierId     String
+  cashier       User             @relation(fields: [cashierId], references: [id])
+  
+  quantity      Int              // Negative for breakage/waste, positive for restock
+  reason        AdjustmentReason
+  receiptRef    String?          // Supplier invoice number or waste slip
+  approvedByPin Boolean          @default(false)
+  createdAt     DateTime         @default(now())
+}
