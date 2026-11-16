@@ -1,7 +1,7 @@
 import { Router, Response } from 'express';
-import { ShiftStatus, PaymentType } from '@prisma/client';
+import { ShiftStatus, PaymentType, Role } from '@prisma/client';
 import prisma from '../prisma';
-import { authenticate, AuthenticatedRequest } from '../middleware/auth';
+import { authenticate, requireRole, AuthenticatedRequest } from '../middleware/auth';
 
 const router = Router();
 router.use(authenticate);
@@ -152,6 +152,42 @@ router.post('/close', async (req: AuthenticatedRequest, res: Response): Promise<
   } catch (error) {
     console.error('Close shift error:', error);
     res.status(500).json({ error: 'Failed to close shift' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// PATCH /api/shifts/:id/approve - Owner sign-off on a closed shift
+// ---------------------------------------------------------------------------
+router.patch('/:id/approve', requireRole(Role.OWNER), async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  try {
+    const id = req.params.id as string;
+
+    const shift = await prisma.shift.findUnique({ where: { id } });
+
+    if (!shift) {
+      res.status(404).json({ error: 'Shift not found' });
+      return;
+    }
+
+    if (shift.status !== ShiftStatus.PENDING_APPROVAL) {
+      res.status(400).json({
+        error: `Cannot approve shift in '${shift.status}' state. Only PENDING_APPROVAL shifts can be approved.`,
+      });
+      return;
+    }
+
+    const approvedShift = await prisma.shift.update({
+      where: { id },
+      data: { status: ShiftStatus.APPROVED },
+    });
+
+    res.json({
+      message: 'Shift reconciled and approved',
+      shift: approvedShift,
+    });
+  } catch (error) {
+    console.error('Approve shift error:', error);
+    res.status(500).json({ error: 'Failed to approve shift' });
   }
 });
 
