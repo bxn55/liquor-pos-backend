@@ -1,5 +1,5 @@
 import { Router, Response } from 'express';
-import { PaymentType, ShiftStatus, Prisma } from '@prisma/client';
+import { PaymentType, ShiftStatus, Prisma, Role } from '@prisma/client';
 import prisma from '../prisma';
 import { authenticate, AuthenticatedRequest } from '../middleware/auth';
 
@@ -23,12 +23,14 @@ router.post('/', async (req: AuthenticatedRequest, res: Response): Promise<void>
       cashTendered = 0,
       mobileTendered = 0,
       mpesaRefCode,
+      approvalPin,
     } = req.body as {
       items: CheckoutItemInput[];
       paymentType: PaymentType;
       cashTendered?: number;
       mobileTendered?: number;
       mpesaRefCode?: string;
+      approvalPin?: string;
     };
 
     const cashierId = req.user!.userId;
@@ -44,7 +46,36 @@ router.post('/', async (req: AuthenticatedRequest, res: Response): Promise<void>
       return;
     }
 
-    // 2. Verify the cashier has an active OPEN shift
+    // 2. Enforce Owner approval PIN if any item includes a price override
+    const hasPriceOverride = items.some(
+      (item) => item.overrideUnitPrice !== undefined && item.overrideUnitPrice !== null
+    );
+
+    if (hasPriceOverride && req.user!.role !== Role.OWNER) {
+      if (!approvalPin || typeof approvalPin !== 'string') {
+        res.status(403).json({
+          error: 'Owner approvalPin is required to override item prices',
+        });
+        return;
+      }
+
+      const authorizingOwner = await prisma.user.findFirst({
+        where: {
+          role: Role.OWNER,
+          approvalPin: approvalPin.trim(),
+        },
+        select: { id: true },
+      });
+
+      if (!authorizingOwner) {
+        res.status(403).json({
+          error: 'Invalid owner approval PIN for price override',
+        });
+        return;
+      }
+    }
+
+    // 3. Verify the cashier has an active OPEN shift
     const activeShift = await prisma.shift.findFirst({
       where: { cashierId, status: ShiftStatus.OPEN },
     });
@@ -54,14 +85,14 @@ router.post('/', async (req: AuthenticatedRequest, res: Response): Promise<void>
       return;
     }
 
-    // 3. Validate M-Pesa code requirement for mobile/split payments
+    // 4. Validate M-Pesa code requirement for mobile/split payments
     const cleanMpesaRef = mpesaRefCode ? String(mpesaRefCode).trim().toUpperCase() : null;
     if ((paymentType === PaymentType.MOBILE_MONEY || paymentType === PaymentType.SPLIT) && !cleanMpesaRef) {
       res.status(400).json({ error: 'mpesaRefCode is required for MOBILE_MONEY or SPLIT payments' });
       return;
     }
 
-    // 4. Execute stock check, pricing math, sale creation & inventory decrement atomically
+    // 5. Execute stock check, pricing math, sale creation & inventory decrement atomically
     const completedSale = await prisma.$transaction(async (tx) => {
       let totalAmount = 0;
       let costTotal = 0;
@@ -96,7 +127,7 @@ router.post('/', async (req: AuthenticatedRequest, res: Response): Promise<void>
           );
         }
 
-        // Determine unit price: manual override > wholesale threshold > standard retail
+        // Determine unit price: authorized override > wholesale threshold > standard retail
         const standardPrice = Number(product.sellingPrice);
         const qualifiesWholesale =
           product.wholesaleMinQty !== null &&
@@ -104,7 +135,16 @@ router.post('/', async (req: AuthenticatedRequest, res: Response): Promise<void>
           qty >= product.wholesaleMinQty;
 
         const basePrice = qualifiesWholesale ? Number(product.wholesalePrice) : standardPrice;
-        const isPriceOverridden = item.overrideUnitPrice !== undefined;
+        const isPriceOverridden =
+          item.overrideUnitPrice !== undefined && item.overrideUnitPrice !== null;
+
+        if (isPriceOverridden) {
+          const overrideVal = Number(item.overrideUnitPrice);
+          if (Number.isNaN(overrideVal) || overrideVal <= 0) {
+            throw new Error(`Invalid override price for ${product.name}`);
+          }
+        }
+
         const effectiveUnitPrice = isPriceOverridden ? Number(item.overrideUnitPrice) : basePrice;
 
         const unitCost = Number(product.costPrice);
@@ -131,7 +171,7 @@ router.post('/', async (req: AuthenticatedRequest, res: Response): Promise<void>
         });
       }
 
-      // 5. Verify tender covers total bill
+      // 6. Verify tender covers total bill
       const cashIn = Number(cashTendered) || 0;
       const mobileIn = Number(mobileTendered) || 0;
       const totalTendered = cashIn + mobileIn;
@@ -188,7 +228,8 @@ router.post('/', async (req: AuthenticatedRequest, res: Response): Promise<void>
     const isClientError =
       message.includes('Insufficient') ||
       message.includes('not found') ||
-      message.includes('Invalid quantity');
+      message.includes('Invalid quantity') ||
+      message.includes('Invalid override');
 
     if (isClientError) {
       res.status(400).json({ error: message });
@@ -229,4 +270,3 @@ router.get('/', async (req: AuthenticatedRequest, res: Response): Promise<void> 
 });
 
 export default router;
-
