@@ -6,6 +6,7 @@ import productRoutes from './routes/product.routes';
 import shiftRoutes from './routes/shift.routes';
 import saleRoutes from './routes/sale.routes';
 import expenseRoutes from './routes/expense.routes';
+import adjustmentRoutes from './routes/adjustment.routes';
 
 dotenv.config();
 
@@ -21,6 +22,7 @@ app.use('/api/products', productRoutes);
 app.use('/api/shifts',shiftRoutes);
 app.use('/api/sales', saleRoutes);
 app.use('/api/expenses', expenseRoutes);
+app.use('/api/adjustments', adjustmentRoutes);
 
 // Health check endpoint
 app.get('/api/health', (_req: Request, res: Response) => {
