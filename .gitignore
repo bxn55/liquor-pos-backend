@@ -1,5 +1,7 @@
-node_modules
-# Keep environment variables out of version control
+node_modules/
+dist/
+generated/
 .env
-
-/generated/prisma
+.env.*
+*.bak
+*.log
